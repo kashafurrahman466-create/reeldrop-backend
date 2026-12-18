@@ -1,10 +1,12 @@
 import ipaddress
+import json
 import os
 import re
 import shutil
 import socket
 import tempfile
-from urllib.parse import urlparse
+from urllib.parse import urlencode, urlparse
+from urllib.request import Request, urlopen
 
 from flask import Flask, after_this_request, jsonify, request, send_file
 from flask_cors import CORS
@@ -44,7 +46,7 @@ def is_safe_public_url(raw_url: str) -> bool:
 
 def format_size(num_bytes):
     if not num_bytes:
-        return "Auto"
+        return "Fast CDN"
     mb = num_bytes / (1024 * 1024)
     return f"{mb:.1f} MB"
 
@@ -63,6 +65,81 @@ def format_duration(seconds):
 def sanitize_filename(name: str) -> str:
     cleaned = re.sub(r"[^a-zA-Z0-9._ -]+", "", name or "reeldrop-media").strip()
     return (cleaned[:80] or "reeldrop-media").replace(" ", "_")
+
+
+def extract_youtube_id(url: str):
+    m = re.search(r"(?:v=|youtu\.be/|shorts/|embed/)([A-Za-z0-9_-]{11})", url)
+    return m.group(1) if m else None
+
+
+def fetch_via_rapidapi(raw_url: str):
+    api_key = os.environ.get("RAPIDAPI_KEY", "").strip()
+    api_host = os.environ.get("RAPIDAPI_HOST", "").strip()
+    api_path = os.environ.get("RAPIDAPI_PATH", "/dl").strip()
+    if not api_key or not api_host:
+        return None
+
+    vid_id = extract_youtube_id(raw_url)
+    query_params = {"url": raw_url}
+    if vid_id and "id" in os.environ.get("RAPIDAPI_MODE", "url").lower():
+        query_params = {"id": vid_id}
+
+    req_url = f"https://{api_host}{api_path}?{urlencode(query_params)}"
+    req = Request(
+        req_url,
+        headers={
+            "x-rapidapi-key": api_key,
+            "x-rapidapi-host": api_host,
+            "User-Agent": "ReelDrop-Backend/1.0",
+        },
+    )
+    with urlopen(req, timeout=20) as resp:
+        payload = json.loads(resp.read().decode("utf-8"))
+
+    # Normalize common RapidAPI video downloader schemas
+    title = payload.get("title") or payload.get("meta", {}).get("title") or "Ready to Download"
+    thumb = payload.get("thumbnail") or payload.get("thumb") or payload.get("meta", {}).get("thumbnail") or ""
+    duration = format_duration(payload.get("duration") or payload.get("lengthSeconds"))
+
+    video_options = []
+    audio_options = []
+
+    raw_formats = payload.get("formats") or payload.get("links") or payload.get("medias") or []
+    if isinstance(raw_formats, list):
+        for f in raw_formats:
+            if not isinstance(f, dict):
+                continue
+            durl = f.get("url") or f.get("link") or ""
+            if not durl.startswith("http"):
+                continue
+            ext = str(f.get("ext") or f.get("extension") or f.get("type") or "mp4").upper()
+            quality = str(f.get("qualityLabel") or f.get("quality") or f.get("resolution") or "HD")
+            mime = str(f.get("mimeType") or f.get("type") or "").lower()
+            entry = {
+                "format_id": str(f.get("itag") or f.get("format_id") or "direct"),
+                "res": quality[:12],
+                "label": f"{ext} • {quality}",
+                "ext": ext[:4],
+                "size": format_size(f.get("contentLength") or f.get("size")),
+                "direct_url": durl,
+            }
+            if "audio" in mime or ext in ("MP3", "M4A", "WAV"):
+                audio_options.append(entry)
+            else:
+                video_options.append(entry)
+
+    if not video_options and not audio_options:
+        return None
+
+    return {
+        "title": title,
+        "duration": duration,
+        "thumbnail": thumb,
+        "platform": "Fast API",
+        "url": raw_url,
+        "video": video_options[:6],
+        "audio": audio_options[:4],
+    }
 
 
 def get_base_ydl_opts(client_list=None):
@@ -84,7 +161,6 @@ def get_base_ydl_opts(client_list=None):
     }
     if client_list:
         opts["extractor_args"] = {"youtube": {"player_client": client_list}}
-    # Optional: set YT_COOKIES_TXT in Render env vars if YouTube blocks cloud IP
     cookies_txt = os.environ.get("YT_COOKIES_TXT", "").strip()
     if cookies_txt:
         cookie_path = os.path.join(tempfile.gettempdir(), "yt_cookies.txt")
@@ -98,8 +174,8 @@ def friendly_error(raw_msg: str) -> str:
     low = (raw_msg or "").lower()
     if "failed to extract any player response" in low or "sign in to confirm" in low or "bot" in low:
         return (
-            "YouTube temporarily blocked this cloud server request. "
-            "Please try another video link, retry in a moment, or test an Instagram/Facebook/Dailymotion link."
+            "YouTube blocked this free cloud server IP. Add a free/freemium RAPIDAPI_KEY "
+            "in Render Environment Variables for fast 1–2s YouTube downloads."
         )
     if "private" in low or "unavailable" in low:
         return "This video is private, deleted, or unavailable."
@@ -108,11 +184,7 @@ def friendly_error(raw_msg: str) -> str:
 
 def extract_with_fallback(raw_url: str, download: bool = False, extra_opts: dict | None = None):
     is_yt = "youtube.com" in raw_url.lower() or "youtu.be" in raw_url.lower()
-    attempts = (
-        [["ios", "android_vr"], ["mweb"], ["tv_embedded"], None]
-        if is_yt
-        else [None]
-    )
+    attempts = [["ios", "android_vr"], ["mweb"], ["tv_embedded"], None] if is_yt else [None]
     last_err = None
     for clients in attempts:
         opts = get_base_ydl_opts(clients)
@@ -130,7 +202,11 @@ def extract_with_fallback(raw_url: str, download: bool = False, extra_opts: dict
 
 @app.route("/health", methods=["GET"])
 def health():
-    return jsonify({"status": "ok", "service": "reeldrop-backend"})
+    return jsonify({
+        "status": "ok",
+        "service": "reeldrop-backend",
+        "rapidapi_enabled": bool(os.environ.get("RAPIDAPI_KEY") and os.environ.get("RAPIDAPI_HOST")),
+    })
 
 
 @app.route("/api/info", methods=["GET", "POST"])
@@ -144,6 +220,15 @@ def media_info():
     if not is_safe_public_url(raw_url):
         return jsonify({"error": "Please provide a valid public http/https video URL."}), 400
 
+    # Fast path: RapidAPI (1–2s direct CDN download URLs, bypasses cloud IP blocks)
+    try:
+        fast_data = fetch_via_rapidapi(raw_url)
+        if fast_data:
+            return jsonify(fast_data)
+    except Exception:
+        pass
+
+    # Fallback path: yt-dlp
     try:
         info = extract_with_fallback(raw_url, download=False)
     except Exception as exc:
@@ -159,18 +244,21 @@ def media_info():
     for fmt in sorted(formats, key=lambda x: (x.get("height") or 0, x.get("tbr") or 0), reverse=True):
         height = fmt.get("height")
         vcodec = fmt.get("vcodec")
+        acodec = fmt.get("acodec")
         if not height or vcodec in (None, "none"):
             continue
         if height in seen_heights or height < 240:
             continue
         seen_heights.add(height)
         est_size = fmt.get("filesize") or fmt.get("filesize_approx")
+        direct = fmt.get("url") if acodec and acodec != "none" else ""
         video_options.append({
             "format_id": fmt.get("format_id"),
             "res": f"{height}p",
             "label": "4K Ultra HD" if height >= 2160 else ("Full HD" if height >= 1080 else ("HD" if height >= 720 else "SD")),
             "ext": "MP4",
             "size": format_size(est_size),
+            "direct_url": direct or "",
         })
         if len(video_options) >= 5:
             break
@@ -182,6 +270,7 @@ def media_info():
             "label": "Best Available",
             "ext": "MP4",
             "size": "Auto",
+            "direct_url": "",
         })
 
     audio_options = [
