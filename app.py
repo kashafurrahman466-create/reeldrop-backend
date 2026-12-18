@@ -80,9 +80,13 @@ def fetch_via_rapidapi(raw_url: str):
         return None
 
     vid_id = extract_youtube_id(raw_url)
-    query_params = {"url": raw_url}
-    if vid_id and "id" in os.environ.get("RAPIDAPI_MODE", "url").lower():
+    mode = os.environ.get("RAPIDAPI_MODE", "url").strip().lower()
+    if vid_id and mode == "videoid":
+        query_params = {"videoId": vid_id, "urlAccess": "normal"}
+    elif vid_id and mode == "id":
         query_params = {"id": vid_id}
+    else:
+        query_params = {"url": raw_url}
 
     req_url = f"https://{api_host}{api_path}?{urlencode(query_params)}"
     req = Request(
@@ -96,37 +100,58 @@ def fetch_via_rapidapi(raw_url: str):
     with urlopen(req, timeout=20) as resp:
         payload = json.loads(resp.read().decode("utf-8"))
 
-    # Normalize common RapidAPI video downloader schemas
+    # Normalize common RapidAPI video downloader schemas (including YouTube Media Downloader)
     title = payload.get("title") or payload.get("meta", {}).get("title") or "Ready to Download"
     thumb = payload.get("thumbnail") or payload.get("thumb") or payload.get("meta", {}).get("thumbnail") or ""
+    if not thumb and isinstance(payload.get("thumbnails"), list) and payload["thumbnails"]:
+        first_t = payload["thumbnails"][-1]
+        if isinstance(first_t, dict):
+            thumb = first_t.get("url") or ""
     duration = format_duration(payload.get("duration") or payload.get("lengthSeconds"))
 
     video_options = []
     audio_options = []
 
+    def append_item(f, force_audio=False):
+        if not isinstance(f, dict):
+            return
+        durl = f.get("url") or f.get("link") or ""
+        if not durl.startswith("http"):
+            return
+        ext = str(f.get("ext") or f.get("extension") or f.get("type") or ("m4a" if force_audio else "mp4")).upper()
+        quality = str(f.get("qualityLabel") or f.get("quality") or f.get("resolution") or ("Audio" if force_audio else "HD"))
+        mime = str(f.get("mimeType") or f.get("type") or "").lower()
+        size_val = f.get("sizeText") or format_size(f.get("contentLength") or f.get("size"))
+        entry = {
+            "format_id": str(f.get("itag") or f.get("format_id") or "direct"),
+            "res": quality[:12],
+            "label": f"{ext} • {quality}",
+            "ext": ext[:4],
+            "size": str(size_val),
+            "direct_url": durl,
+        }
+        if force_audio or "audio" in mime or ext in ("MP3", "M4A", "WAV"):
+            audio_options.append(entry)
+        else:
+            video_options.append(entry)
+
+    # YouTube Media Downloader schema: videos.items / audios.items
+    yt_videos = payload.get("videos", {}).get("items") if isinstance(payload.get("videos"), dict) else None
+    if isinstance(yt_videos, list):
+        # Prefer progressive formats with audio first
+        ordered = sorted(yt_videos, key=lambda x: (1 if isinstance(x, dict) and x.get("hasAudio") else 0), reverse=True)
+        for f in ordered:
+            append_item(f, force_audio=False)
+
+    yt_audios = payload.get("audios", {}).get("items") if isinstance(payload.get("audios"), dict) else None
+    if isinstance(yt_audios, list):
+        for f in yt_audios:
+            append_item(f, force_audio=True)
+
     raw_formats = payload.get("formats") or payload.get("links") or payload.get("medias") or []
     if isinstance(raw_formats, list):
         for f in raw_formats:
-            if not isinstance(f, dict):
-                continue
-            durl = f.get("url") or f.get("link") or ""
-            if not durl.startswith("http"):
-                continue
-            ext = str(f.get("ext") or f.get("extension") or f.get("type") or "mp4").upper()
-            quality = str(f.get("qualityLabel") or f.get("quality") or f.get("resolution") or "HD")
-            mime = str(f.get("mimeType") or f.get("type") or "").lower()
-            entry = {
-                "format_id": str(f.get("itag") or f.get("format_id") or "direct"),
-                "res": quality[:12],
-                "label": f"{ext} • {quality}",
-                "ext": ext[:4],
-                "size": format_size(f.get("contentLength") or f.get("size")),
-                "direct_url": durl,
-            }
-            if "audio" in mime or ext in ("MP3", "M4A", "WAV"):
-                audio_options.append(entry)
-            else:
-                video_options.append(entry)
+            append_item(f, force_audio=False)
 
     if not video_options and not audio_options:
         return None
