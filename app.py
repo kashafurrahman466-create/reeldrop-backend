@@ -12,7 +12,6 @@ import yt_dlp
 
 app = Flask(__name__)
 
-# Allow your live ReelDrop site and optional custom domains
 ALLOWED_ORIGINS = [
     o.strip()
     for o in os.environ.get(
@@ -34,7 +33,6 @@ def is_safe_public_url(raw_url: str) -> bool:
         host = parsed.hostname.lower()
         if host in ("localhost", "0.0.0.0"):
             return False
-        # Resolve and reject private/loopback/link-local IPs
         for info in socket.getaddrinfo(host, None):
             ip = ipaddress.ip_address(info[4][0])
             if ip.is_private or ip.is_loopback or ip.is_link_local or ip.is_reserved:
@@ -67,6 +65,69 @@ def sanitize_filename(name: str) -> str:
     return (cleaned[:80] or "reeldrop-media").replace(" ", "_")
 
 
+def get_base_ydl_opts(client_list=None):
+    opts = {
+        "quiet": True,
+        "no_warnings": True,
+        "noplaylist": True,
+        "geo_bypass": True,
+        "socket_timeout": 25,
+        "retries": 2,
+        "http_headers": {
+            "User-Agent": (
+                "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+                "AppleWebKit/537.36 (KHTML, like Gecko) "
+                "Chrome/131.0.0.0 Safari/537.36"
+            ),
+            "Accept-Language": "en-US,en;q=0.9",
+        },
+    }
+    if client_list:
+        opts["extractor_args"] = {"youtube": {"player_client": client_list}}
+    # Optional: set YT_COOKIES_TXT in Render env vars if YouTube blocks cloud IP
+    cookies_txt = os.environ.get("YT_COOKIES_TXT", "").strip()
+    if cookies_txt:
+        cookie_path = os.path.join(tempfile.gettempdir(), "yt_cookies.txt")
+        with open(cookie_path, "w", encoding="utf-8") as cf:
+            cf.write(cookies_txt)
+        opts["cookiefile"] = cookie_path
+    return opts
+
+
+def friendly_error(raw_msg: str) -> str:
+    low = (raw_msg or "").lower()
+    if "failed to extract any player response" in low or "sign in to confirm" in low or "bot" in low:
+        return (
+            "YouTube temporarily blocked this cloud server request. "
+            "Please try another video link, retry in a moment, or test an Instagram/Facebook/Dailymotion link."
+        )
+    if "private" in low or "unavailable" in low:
+        return "This video is private, deleted, or unavailable."
+    return "Could not process this link right now. Please verify it is a public video URL."
+
+
+def extract_with_fallback(raw_url: str, download: bool = False, extra_opts: dict | None = None):
+    is_yt = "youtube.com" in raw_url.lower() or "youtu.be" in raw_url.lower()
+    attempts = (
+        [["ios", "android_vr"], ["mweb"], ["tv_embedded"], None]
+        if is_yt
+        else [None]
+    )
+    last_err = None
+    for clients in attempts:
+        opts = get_base_ydl_opts(clients)
+        if not download:
+            opts["skip_download"] = True
+        if extra_opts:
+            opts.update(extra_opts)
+        try:
+            with yt_dlp.YoutubeDL(opts) as ydl:
+                return ydl.extract_info(raw_url, download=download)
+        except Exception as exc:
+            last_err = exc
+    raise last_err
+
+
 @app.route("/health", methods=["GET"])
 def health():
     return jsonify({"status": "ok", "service": "reeldrop-backend"})
@@ -83,18 +144,10 @@ def media_info():
     if not is_safe_public_url(raw_url):
         return jsonify({"error": "Please provide a valid public http/https video URL."}), 400
 
-    ydl_opts = {
-        "quiet": True,
-        "no_warnings": True,
-        "skip_download": True,
-        "noplaylist": True,
-    }
-
     try:
-        with yt_dlp.YoutubeDL(ydl_opts) as ydl:
-            info = ydl.extract_info(raw_url, download=False)
+        info = extract_with_fallback(raw_url, download=False)
     except Exception as exc:
-        return jsonify({"error": f"Could not read this link: {str(exc)[:180]}"}), 422
+        return jsonify({"error": friendly_error(str(exc))}), 422
 
     if not info:
         return jsonify({"error": "No media found at this URL."}), 404
@@ -103,7 +156,6 @@ def media_info():
     video_options = []
     seen_heights = set()
 
-    # Prefer mp4/combined or high-quality video streams (merged with bestaudio during download)
     for fmt in sorted(formats, key=lambda x: (x.get("height") or 0, x.get("tbr") or 0), reverse=True):
         height = fmt.get("height")
         vcodec = fmt.get("vcodec")
@@ -171,11 +223,9 @@ def media_download():
     out_tmpl = os.path.join(tmp_dir, "%(title).60s.%(ext)s")
 
     if mode == "audio":
-        ydl_opts = {
+        extra = {
             "format": "bestaudio/best",
             "outtmpl": out_tmpl,
-            "noplaylist": True,
-            "quiet": True,
             "max_filesize": 150 * 1024 * 1024,
             "postprocessors": [
                 {
@@ -187,24 +237,23 @@ def media_download():
         }
     else:
         fmt_selector = (
-            f"{format_id}+bestaudio/best" if format_id and format_id != "best" else "bestvideo[ext=mp4]+bestaudio[ext=m4a]/best[ext=mp4]/best"
+            f"{format_id}+bestaudio/best"
+            if format_id and format_id != "best"
+            else "bestvideo[ext=mp4]+bestaudio[ext=m4a]/best[ext=mp4]/best"
         )
-        ydl_opts = {
+        extra = {
             "format": fmt_selector,
             "merge_output_format": "mp4",
             "outtmpl": out_tmpl,
-            "noplaylist": True,
-            "quiet": True,
             "max_filesize": 250 * 1024 * 1024,
         }
 
     try:
-        with yt_dlp.YoutubeDL(ydl_opts) as ydl:
-            info = ydl.extract_info(raw_url, download=True)
-            title = sanitize_filename(info.get("title") or "reeldrop-media")
+        info = extract_with_fallback(raw_url, download=True, extra_opts=extra)
+        title = sanitize_filename(info.get("title") or "reeldrop-media")
     except Exception as exc:
         shutil.rmtree(tmp_dir, ignore_errors=True)
-        return jsonify({"error": f"Download failed: {str(exc)[:180]}"}), 422
+        return jsonify({"error": friendly_error(str(exc))}), 422
 
     files = [os.path.join(tmp_dir, f) for f in os.listdir(tmp_dir) if os.path.isfile(os.path.join(tmp_dir, f))]
     if not files:
