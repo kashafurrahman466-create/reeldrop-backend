@@ -1,0 +1,9 @@
+services:
+  - type: web
+    name: reeldrop-backend
+    env: docker
+    plan: free
+    healthCheckPath: /health
+    envVars:
+      - key: ALLOWED_ORIGINS
+        value: https://reeldrop01.netlify.app
