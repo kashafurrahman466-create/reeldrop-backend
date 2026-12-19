@@ -5,6 +5,7 @@ import re
 import shutil
 import socket
 import tempfile
+import time
 from urllib.parse import urlencode, urlparse
 from urllib.request import Request, urlopen
 
@@ -13,6 +14,9 @@ from flask_cors import CORS
 import yt_dlp
 
 app = Flask(__name__)
+
+INFO_CACHE = {}
+CACHE_TTL_SECONDS = 600
 
 ALLOWED_ORIGINS = [
     o.strip()
@@ -82,7 +86,7 @@ def fetch_via_rapidapi(raw_url: str):
     vid_id = extract_youtube_id(raw_url)
     mode = os.environ.get("RAPIDAPI_MODE", "url").strip().lower()
     if vid_id and mode == "videoid":
-        query_params = {"videoId": vid_id, "urlAccess": "normal"}
+        query_params = {"videoId": vid_id, "urlAccess": "normal", "videos": "true", "audios": "true", "subtitles": "false", "related": "false"}
     elif vid_id and mode == "id":
         query_params = {"id": vid_id}
     else:
@@ -112,22 +116,31 @@ def fetch_via_rapidapi(raw_url: str):
     video_options = []
     audio_options = []
 
+    seen_keys = set()
+
     def append_item(f, force_audio=False):
         if not isinstance(f, dict):
             return
         durl = f.get("url") or f.get("link") or ""
         if not durl.startswith("http"):
             return
-        ext = str(f.get("ext") or f.get("extension") or f.get("type") or ("m4a" if force_audio else "mp4")).upper()
+        ext = str(f.get("ext") or f.get("extension") or f.get("type") or ("m4a" if force_audio else "mp4")).upper()[:4]
         quality = str(f.get("qualityLabel") or f.get("quality") or f.get("resolution") or ("Audio" if force_audio else "HD"))
         mime = str(f.get("mimeType") or f.get("type") or "").lower()
         size_val = f.get("sizeText") or format_size(f.get("contentLength") or f.get("size"))
+        has_audio = True if force_audio else bool(f.get("hasAudio", True))
+        dedup_key = (force_audio, ext, quality, has_audio)
+        if dedup_key in seen_keys:
+            return
+        seen_keys.add(dedup_key)
+        tag = "" if (force_audio or has_audio) else " (No Audio)"
         entry = {
             "format_id": str(f.get("itag") or f.get("format_id") or "direct"),
             "res": quality[:12],
-            "label": f"{ext} • {quality}",
-            "ext": ext[:4],
+            "label": f"{ext} • {quality}{tag}",
+            "ext": ext,
             "size": str(size_val),
+            "has_audio": has_audio,
             "direct_url": durl,
         }
         if force_audio or "audio" in mime or ext in ("MP3", "M4A", "WAV"):
@@ -139,7 +152,7 @@ def fetch_via_rapidapi(raw_url: str):
     yt_videos = payload.get("videos", {}).get("items") if isinstance(payload.get("videos"), dict) else None
     if isinstance(yt_videos, list):
         # Prefer progressive formats with audio first
-        ordered = sorted(yt_videos, key=lambda x: (1 if isinstance(x, dict) and x.get("hasAudio") else 0), reverse=True)
+        ordered = sorted(yt_videos, key=lambda x: (1 if isinstance(x, dict) and x.get("hasAudio") else 0, 1 if isinstance(x, dict) and str(x.get("extension", "")).lower() == "mp4" else 0), reverse=True)
         for f in ordered:
             append_item(f, force_audio=False)
 
@@ -245,10 +258,19 @@ def media_info():
     if not is_safe_public_url(raw_url):
         return jsonify({"error": "Please provide a valid public http/https video URL."}), 400
 
-    # Fast path: RapidAPI (1–2s direct CDN download URLs, bypasses cloud IP blocks)
+    # Cache check (instant repeat lookups, saves RapidAPI quota)
+    now = time.time()
+    cached = INFO_CACHE.get(raw_url)
+    if cached and (now - cached[0]) < CACHE_TTL_SECONDS:
+        return jsonify(cached[1])
+
+    # Fast path: RapidAPI (direct CDN download URLs, bypasses cloud IP blocks)
     try:
         fast_data = fetch_via_rapidapi(raw_url)
         if fast_data:
+            if len(INFO_CACHE) > 200:
+                INFO_CACHE.clear()
+            INFO_CACHE[raw_url] = (now, fast_data)
             return jsonify(fast_data)
     except Exception:
         pass
@@ -378,6 +400,43 @@ def media_download():
     ext = "mp3" if mode == "audio" else os.path.splitext(out_file)[1].lstrip(".") or "mp4"
     return send_file(out_file, as_attachment=True, download_name=f"{title}.{ext}")
 
+
+
+
+@app.route("/api/proxy", methods=["GET"])
+def proxy_download():
+    target_url = (request.args.get("url") or "").strip()
+    title = sanitize_filename(request.args.get("title") or "reeldrop-video")
+    ext = re.sub(r"[^a-zA-Z0-9]+", "", (request.args.get("ext") or "mp4").lower())[:4] or "mp4"
+    if not is_safe_public_url(target_url):
+        return jsonify({"error": "Invalid download URL."}), 400
+    host = (urlparse(target_url).hostname or "").lower()
+    allowed_suffixes = (".googlevideo.com", ".youtube.com", ".cdninstagram.com", ".fbcdn.net", ".tiktokcdn.com", ".twimg.com")
+    if not any(host.endswith(suf) for suf in allowed_suffixes):
+        return jsonify({"error": "Direct download host is not permitted."}), 403
+    try:
+        req = Request(target_url, headers={"User-Agent": "Mozilla/5.0", "Accept": "*/*"})
+        upstream = urlopen(req, timeout=30)
+        from flask import Response, stream_with_context
+        def generate():
+            try:
+                while True:
+                    chunk = upstream.read(64 * 1024)
+                    if not chunk:
+                        break
+                    yield chunk
+            finally:
+                upstream.close()
+        headers = {
+            "Content-Disposition": f'attachment; filename="{title}.{ext}"',
+            "Content-Type": upstream.headers.get("Content-Type", f"video/{ext}"),
+        }
+        cl = upstream.headers.get("Content-Length")
+        if cl:
+            headers["Content-Length"] = cl
+        return Response(stream_with_context(generate()), headers=headers)
+    except Exception:
+        return jsonify({"error": "Download stream expired. Please fetch the link again."}), 502
 
 if __name__ == "__main__":
     port = int(os.environ.get("PORT", 8000))
